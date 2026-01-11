@@ -1,5 +1,8 @@
 import argparse
 import torch
+import numpy as np
+import os
+from pathlib import Path
 
 from llava.constants import (
     IMAGE_TOKEN_INDEX,
@@ -24,6 +27,19 @@ import requests
 from PIL import Image
 from io import BytesIO
 import re
+from tqdm import tqdm
+
+# 导入点云生成函数
+import sys
+# 获取项目根目录（LLaVA-3D）
+current_file = os.path.abspath(__file__)
+project_root = os.path.dirname(os.path.dirname(os.path.dirname(current_file)))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+from depth2points import depth_to_pointcloud
+
+# 导入 trimesh 用于保存 GLB
+import trimesh
 
 
 def image_parser(args):
@@ -177,6 +193,201 @@ def eval_model(args):
 
     outputs = tokenizer.batch_decode(output_ids, skip_special_tokens=True)[0].strip()
     print(outputs)
+    
+    # 提取边界框坐标并转换为 numpy 数组
+    # 匹配方括号中的数字列表，例如 [0.030, -0.151, 0.510, 1.089, 2.221, 1.088]
+    # 格式: [center_x, center_y, center_z, x_length, y_length, z_length]
+    bbox_pattern = r'\[([^\]]+)\]'
+    matches = re.findall(bbox_pattern, outputs)
+    
+    bbox_array = None
+    for match in matches:
+        # 提取所有数字（包括负数和小数）
+        bbox_values = [float(x.strip()) for x in re.findall(r'-?\d+\.?\d*', match)]
+        
+        if len(bbox_values) == 6:
+            bbox_array = np.array(bbox_values, dtype=np.float32)
+            break
+    
+    if bbox_array is not None:
+        print(f"\n提取的边界框 (6维, shape={bbox_array.shape}):")
+        print(f"  [center_x, center_y, center_z, x_length, y_length, z_length]")
+        print(f"  {bbox_array}")
+    else:
+        print("\n未找到有效的6维边界框坐标")
+    
+    # 如果是 video 模式，生成点云并保存 GLB 文件
+    if mode == 'video':
+        # 从 video_path 提取 scene_id
+        scene_id = os.path.basename(os.path.normpath(args.video_path))
+        
+        # 从 query 中提取第8个单词到问号的内容
+        # 例如: "What is the bounding box for the bed? Please output..."
+        # 第8个单词是 "bed"（索引7），到问号为止
+        words = args.query.split()
+        if len(words) >= 8:
+            # 找到第8个单词（索引7）到问号的位置
+            query_part = ' '.join(words[7:])  # 从第8个单词开始
+            # 提取到问号
+            qs_match = re.search(r'^([^?]+)', query_part)
+            if qs_match:
+                qs = qs_match.group(1).strip().lower().replace(' ', '_')
+            else:
+                qs = '_'.join(words[7:10]).lower() if len(words) >= 10 else 'object'
+        else:
+            qs = 'object'
+        
+        # 创建输出目录
+        output_dir = Path(f"output/{scene_id}/{qs}")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output_glb_path = output_dir / "scene_with_bbox.glb"
+        
+        print(f"\n生成点云并保存到: {output_glb_path}")
+        
+        # Tensor shapes 都是确定的:
+        # images_tensor: (1, N, 3, H, W) - 这是归一化后的值，需要反归一化
+        # depths_tensor: (1, N, H, W)
+        # poses_tensor: (1, N, 4, 4)
+        # intrinsics_tensor: (1, N, 4, 4)
+        
+        print("从 images_tensor 反归一化获取 RGB 颜色...")
+        
+        # 获取 CLIP 的归一化参数（从 processor 中获取实际使用的参数）
+        video_processor = processor['video']
+        clip_processor = video_processor.image_processor
+        
+        # CLIP 的预处理流程：pixel_value -> rescale (除以255) -> normalize ((x - mean) / std)
+        # 所以 images_tensor 的值是: (pixel_value / 255 - mean) / std
+        # 反归一化: pixel_value = ((images_tensor * std) + mean) * 255
+        
+        image_mean = np.array(clip_processor.image_mean)  # [0.48145466, 0.4578275, 0.40821073]
+        image_std = np.array(clip_processor.image_std)    # [0.26862954, 0.26130258, 0.27577711]
+        
+        # 转换为 numpy 并处理第一个 batch (B=1)
+        # images: (1, N, 3, H, W) -> (N, 3, H, W)
+        images_normalized = images_tensor[0].cpu().float().numpy()  # (N, 3, H, W)
+        
+        # 将 (N, 3, H, W) 转换为 (N, H, W, 3) 以便进行逐通道的反归一化
+        images_normalized = images_normalized.transpose(0, 2, 3, 1)  # (N, H, W, 3)
+        
+        # 反归一化: original_pixel = (normalized * std + mean) * 255
+        # images_normalized 的 shape 是 (N, H, W, 3)，需要广播 mean 和 std
+        images_np = (images_normalized * image_std + image_mean) * 255.0
+        images_np = np.clip(images_np, 0, 255).astype(np.uint8)  # (N, H, W, 3)
+        
+        print(f"反归一化后的 RGB 图像 shape: {images_np.shape}, dtype: {images_np.dtype}, 值范围: [{images_np.min()}, {images_np.max()}]")
+        
+        # depths: (1, N, H, W) -> (N, H, W)
+        depths_np = depths_tensor[0].cpu().float().numpy()  # (N, H, W)
+        
+        # poses: (1, N, 4, 4) -> (N, 4, 4) - 应该是 camera_to_world (已经经过 axis_align_matrix 转换)
+        poses_np = poses_tensor[0].cpu().float().numpy()  # (N, 4, 4)
+        
+        # 获取 axis_align_matrix 并进行反向转换
+        # poses_tensor 中的 poses 已经经过了 axis_align_matrix @ pose 的转换（在 video_processor 的 preprocess 中）
+        # 需要在生成点云前反向转换：左乘 inv(axis_align_matrix)
+        # 从 videos_dict 中获取 axis_align_matrix（只在点云生成环节使用）
+        axis_align_matrix = videos_dict['axis_align_matrix'].cpu().float().numpy()  # (4, 4)
+        
+        # 对 poses 进行反向转换：左乘 axis_align_matrix 的逆
+        axis_align_matrix_inv = np.linalg.inv(axis_align_matrix)  # (4, 4)
+        # 对每个 pose 进行反向转换：inv(axis_align_matrix) @ pose
+        # poses_np = np.array([axis_align_matrix_inv @ pose for pose in poses_np])  # (N, 4, 4)
+        # print(f"已对 poses 进行 axis_align_matrix 反向转换 (左乘逆矩阵)")
+        
+        # intrinsics: (1, N, 4, 4) -> (N, 4, 4) -> 提取前 3x3 部分
+        intrinsics_4x4 = intrinsics_tensor[0].cpu().float().numpy()  # (N, 4, 4)
+        intrinsics_np = intrinsics_4x4[:, :3, :3]  # (N, 3, 3) - 提取前 3x3 内参矩阵
+        
+        # depth_to_pointcloud 需要 world_to_camera (extrinsics)，所以对 poses 取逆
+        # poses 是 camera_to_world，取逆后得到 world_to_camera
+        extrinsics_np = np.linalg.inv(poses_np)  # (N, 4, 4) - world to camera
+        
+        # 生成点云
+        print("正在生成点云...")
+        points, colors = depth_to_pointcloud(
+            depth=depths_np,
+            intrinsics=intrinsics_np,
+            extrinsics=extrinsics_np,
+            images=images_np
+        )
+        
+        print(f"生成的点云包含 {len(points)} 个点")
+        
+        # 确保颜色格式正确：uint8, 范围 [0, 255], shape (N, 3) 或 (N, 4)
+        if colors.dtype != np.uint8:
+            colors = np.clip(colors, 0, 255).astype(np.uint8)
+        if colors.shape[1] == 3:
+            # 如果是 RGB，添加 alpha 通道以更好地在 GLB 中显示
+            colors_with_alpha = np.column_stack([colors, np.full(len(colors), 255, dtype=np.uint8)])
+        else:
+            colors_with_alpha = colors
+        
+        # 创建点云 mesh，确保颜色被正确设置
+        point_cloud = trimesh.PointCloud(vertices=points, colors=colors_with_alpha)
+        
+        # 验证点云有颜色信息
+        if hasattr(point_cloud.visual, 'vertex_colors'):
+            print(f"点云颜色信息: shape={point_cloud.visual.vertex_colors.shape}, dtype={point_cloud.visual.vertex_colors.dtype}")
+        
+        # 创建 AABB box mesh（如果找到了边界框）
+        scene = trimesh.Scene([point_cloud])
+        
+        if bbox_array is not None:
+            # 创建 AABB box 线框（线段）
+            cx, cy, cz, lx, ly, lz = bbox_array
+            box_center = np.array([cx, cy, cz])
+            half_size = np.array([lx, ly, lz]) / 2.0
+            
+            # 计算 8 个顶点的坐标
+            # 使用相对中心点的偏移
+            offsets = np.array([
+                [-1, -1, -1],  # 0: 左下后
+                [ 1, -1, -1],  # 1: 右下后
+                [-1,  1, -1],  # 2: 左上后
+                [ 1,  1, -1],  # 3: 右上后
+                [-1, -1,  1],  # 4: 左下前
+                [ 1, -1,  1],  # 5: 右下前
+                [-1,  1,  1],  # 6: 左上前
+                [ 1,  1,  1],  # 7: 右上前
+            ], dtype=np.float32)
+            
+            # 应用尺寸和中心点
+            vertices = box_center + offsets * half_size
+            
+            # 定义 12 条边（每个立方体有 12 条边）
+            edges = np.array([
+                [0, 1], [1, 3], [3, 2], [2, 0],  # 后面（z=-1）
+                [4, 5], [5, 7], [7, 6], [6, 4],  # 前面（z=1）
+                [0, 4], [1, 5], [2, 6], [3, 7],  # 连接前后的边
+            ], dtype=np.int32)
+            
+            # 创建线框：使用 Path3D 来创建线段集合
+            # 收集所有唯一的顶点和边连接
+            all_vertices = vertices.copy()  # 8 个顶点
+            all_edges = edges.copy()  # 12 条边
+            
+            # 创建 Path3D 的 entities（线段实体）
+            from trimesh.path.entities import Line
+            line_entities = []
+            for edge in all_edges:
+                line_entity = Line(points=edge)
+                line_entities.append(line_entity)
+            
+            # 创建 Path3D 对象
+            from trimesh.path import Path3D
+            box_wireframe = Path3D(entities=line_entities, vertices=all_vertices)
+            
+            # 设置颜色为红色，半透明（128 = 50% 透明度）
+            # Path3D 的 colors 必须是 per-entity，为每条线段设置颜色
+            num_edges = len(line_entities)
+            box_wireframe.colors = np.tile([255, 0, 0, 128], (num_edges, 1)).astype(np.uint8)
+            
+            scene.add_geometry(box_wireframe, node_name='bbox')
+        
+        # 保存 GLB 文件
+        scene.export(str(output_glb_path))
+        print(f"✓ 已保存 GLB 文件到: {output_glb_path}")
 
 
 if __name__ == "__main__":

@@ -206,6 +206,12 @@ def process_videos(videos, video_processor, mode='random', device=None, text=Non
     videos_dict['depths'] = torch.stack(new_depths, dim=0)
     videos_dict['poses'] = torch.stack(new_poses, dim=0)
     videos_dict['intrinsics'] = torch.stack(new_intrinsics, dim=0)
+    
+    # 获取 axis_align_matrix（通常所有 video 使用相同的 axis_align_matrix，取第一个）
+    if new_videos and 'axis_align_matrix' in new_videos[0]:
+        videos_dict['axis_align_matrix'] = new_videos[0]['axis_align_matrix']
+    
+    
     return videos_dict
 
 

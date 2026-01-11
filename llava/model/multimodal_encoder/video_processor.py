@@ -439,5 +439,6 @@ class RGBDVideoProcessor(ProcessorMixin):
         video_dict['depth_images'] = torch.stack(depth_images)  # (V, 336,336)
         video_dict['poses'] = torch.stack(poses)  # (V, 4, 4)
         video_dict['intrinsic'] = intrinsic  # (V, 4, 4)
+        video_dict['axis_align_matrix'] = torch.from_numpy(axis_align_matrix).float()  # (4, 4) - 保存原始的 axis_align_matrix
 
         return video_dict
